@@ -99,9 +99,29 @@ class Api:
     def __init__(self) -> None:
         self.client = httpx.AsyncClient(base_url=base_url(), timeout=httpx.Timeout(120.0, connect=3.0))
         self.on_submit: Any = None  # called with (ctx, job) after each submission
+        self._restarting = asyncio.Lock()
+
+    async def request(self, method: str, path: str, **kw) -> httpx.Response:
+        """Sends one request, starting the headless Mozaic again if it has gone.
+
+        The stdio server outlives its backend: `ensure_backend` runs once, when the
+        client first connects, but the headless Mozaic exits after 30 idle minutes,
+        and a client such as Pendragon keeps this process for days. Every call after
+        that was refused at the socket and reached the agent as a bare "Error
+        executing tool", while nothing ever started the backend again.
+
+        Only a refused connection is retried. It means the request never arrived,
+        so sending it again cannot queue a job twice.
+        """
+        try:
+            return await self.client.request(method, path, **kw)
+        except httpx.ConnectError:
+            async with self._restarting:
+                await asyncio.to_thread(ensure_backend)
+            return await self.client.request(method, path, **kw)
 
     async def call(self, method: str, path: str, **kw) -> Any:
-        r = await self.client.request(method, path, **kw)
+        r = await self.request(method, path, **kw)
         if r.status_code >= 400:
             try:
                 detail = r.json().get("detail", r.text)
@@ -165,7 +185,7 @@ class Api:
         return [json.dumps(summary, indent=2), *content]
 
     async def preview(self, aid: str) -> Image:
-        r = await self.client.get(f"/api/assets/{aid}/thumb")
+        r = await self.request("GET", f"/api/assets/{aid}/thumb")
         r.raise_for_status()
         return Image(data=r.content, format="webp")
 
