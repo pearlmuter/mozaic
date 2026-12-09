@@ -1,19 +1,21 @@
 import { create } from 'zustand'
-import { api, type Asset, type EngineStatus, type Job, type Models, type Op, type Settings, type SetupStatus } from './api'
+import { api, type Asset, type EngineStatus, type Job, type ModelId, type Models, type Op, type Settings, type SetupStatus } from './api'
 import { NEUTRAL, type Adjustments, type Histogram } from './develop'
 
-export type Tool = 'create' | 'edit' | 'region' | 'expand' | 'cutout' | 'remix' | 'layout' | 'crop' | 'adjust' | 'resize'
-export type ModelId = 'qwen' | 'moss'
-// What the top bar switches between: one of the two models, or the traditional photo tools, which need neither.
+export type Tool = 'create' | 'edit' | 'region' | 'expand' | 'cutout' | 'remix' | 'layout' | 'vectorize' | 'crop' | 'adjust' | 'resize'
+export type { ModelId }
+// What the top bar switches between: one of the models, or the traditional photo tools, which need none.
 export type Workspace = ModelId | 'traditional'
 
 export const MODEL_TOOLS: Record<Workspace, Tool[]> = {
   qwen: ['create', 'edit', 'region', 'expand', 'cutout', 'remix'],
   moss: ['create', 'layout'],
+  svg: ['vectorize'],
   traditional: ['crop', 'adjust', 'resize'],
 }
-export const MODEL_NAMES: Record<ModelId, string> = { qwen: 'Qwen Image 2.1', moss: 'MOSS-Image' }
-export const WORKSPACE_NAMES: Record<Workspace, string> = { ...MODEL_NAMES, traditional: 'Traditional' }
+export const MODEL_NAMES: Record<ModelId, string> = { qwen: 'Qwen Image 2.1', moss: 'MOSS-Image', svg: 'Unlimited-SVG' }
+export const WORKSPACE_NAMES: Record<Workspace, string> = { traditional: 'Edit', qwen: 'Qwen', moss: 'MOSS', svg: 'SVG' }
+export const MODELS: ModelId[] = ['qwen', 'moss', 'svg']
 export type View = 'studio' | 'library'
 
 export type Sampling = {
@@ -83,6 +85,10 @@ export type MossForm = {
 export type LayoutItem = { id: string; label: 'text' | 'object'; caption: string; text: string; box: [number, number, number, number] }
 export type LayoutForm = { summary: string; items: LayoutItem[]; selected: string | null }
 
+// Unlimited-SVG. `kind` picks Baidu's recommended temperature; `temperature` is only sent when `customTemp` is on.
+export type SvgKind = 'graphic' | 'diagram' | 'illustration' | 'photo'
+export type VectorizeForm = { image: string | null; kind: SvgKind; customTemp: boolean; temperature: number; maxTokens: number; count: number; seed: number }
+
 export type MaskTool = 'brush' | 'eraser' | 'rect' | 'ellipse' | 'lasso'
 
 export type Toast = { id: number; text: string; kind: 'info' | 'error' | 'success' }
@@ -100,6 +106,7 @@ type State = {
   layoutView: 'edit' | 'result'
   moss: MossForm
   layout: LayoutForm
+  vectorize: VectorizeForm
   connected: boolean
   jobs: Job[]
   assets: Asset[]
@@ -127,7 +134,7 @@ type State = {
   mask: { tool: MaskTool; size: number; version: number; hasMask: boolean }
 
   set: (p: Partial<State>) => void
-  patch: <K extends 'create' | 'edit' | 'region' | 'expand' | 'cutout' | 'remix' | 'adjust' | 'resize' | 'sampling' | 'mask' | 'moss' | 'layout'>(k: K, v: Partial<State[K]>) => void
+  patch: <K extends 'create' | 'edit' | 'region' | 'expand' | 'cutout' | 'remix' | 'adjust' | 'resize' | 'sampling' | 'mask' | 'moss' | 'layout' | 'vectorize'>(k: K, v: Partial<State[K]>) => void
   toast: (text: string, kind?: Toast['kind']) => void
   upsertAsset: (a: Asset) => void
   removeAsset: (id: string) => void
@@ -169,11 +176,11 @@ function follow(job: Job, queued: boolean) {
 
 export const useStore = create<State>((set, get) => ({
   view: 'studio',
-  tool: saved.tool ?? 'create',
+  tool: MODEL_TOOLS.traditional.includes(saved.tool) ? saved.tool : 'adjust',
   engine: null,
   setup: null,
   activeModel: 'qwen',
-  workspace: saved.workspace === 'traditional' ? 'traditional' : 'qwen',
+  workspace: 'traditional',
   engines: {},
   setups: {},
   mossInfo: null,
@@ -189,6 +196,7 @@ export const useStore = create<State>((set, get) => ({
     items: [],
     ...(saved.layout ?? {}),
   },
+  vectorize: { kind: 'graphic', customTemp: false, temperature: 0, maxTokens: 30000, count: 1, seed: -1, ...(saved.vectorize ?? {}), image: null },
   connected: false,
   jobs: [],
   assets: [],
@@ -270,13 +278,14 @@ export const useStore = create<State>((set, get) => ({
     else if (tool === 'resize') s.patch('resize', { image: id, width: 0, height: 0 })
     else if (tool === 'cutout') s.patch('cutout', { image: id })
     else if (tool === 'remix') s.patch('remix', { image: id })
+    else if (tool === 'vectorize') s.patch('vectorize', { image: id })
     const workspace = MODEL_TOOLS.traditional.includes(tool) ? 'traditional' : s.workspace === 'traditional' ? s.activeModel : s.workspace
     set({ tool, workspace, view: 'studio', viewing: id, live: null, compare: false })
   },
   // A blank stage for the next prompt; the previous image stays in the library and the prompt is kept to tweak.
   newImage: () => {
     const s = get()
-    set({ tool: s.tool === 'layout' ? 'layout' : 'create', view: 'studio', viewing: null, live: null, compare: false, layoutView: 'edit' })
+    set({ tool: s.workspace === 'traditional' || s.tool === 'layout' ? s.tool : 'create', view: 'studio', viewing: null, live: null, compare: false, layoutView: 'edit' })
     requestAnimationFrame(() => window.dispatchEvent(new Event('mozaic:focus-prompt')))
   },
   loadAssets: async () => {
@@ -289,7 +298,7 @@ export const useStore = create<State>((set, get) => ({
   loadModels: async () => {
     try {
       if (get().activeModel === 'moss') set({ mossInfo: await api.mossInfo() })
-      else set({ models: await api.models() })
+      else if (get().activeModel === 'qwen') set({ models: await api.models() })
     } catch {
       /* engine not ready yet */
     }
@@ -302,13 +311,13 @@ export const useStore = create<State>((set, get) => ({
     // The traditional tools don't depend on the model, so a model change leaves that workspace alone.
     if (s.workspace !== 'traditional') {
       out.workspace = active
-      if (!MODEL_TOOLS[active].includes(s.tool)) out.tool = 'create'
+      if (!MODEL_TOOLS[active].includes(s.tool)) out.tool = MODEL_TOOLS[active][0]
     }
     set(out)
   },
   switchModel: async (m) => {
     const s = get()
-    if (s.workspace !== m) set({ workspace: m, tool: MODEL_TOOLS[m].includes(s.tool) ? s.tool : 'create' })
+    if (s.workspace !== m) set({ workspace: m, tool: MODEL_TOOLS[m].includes(s.tool) ? s.tool : MODEL_TOOLS[m][0] })
     if (s.activeModel === m) return
     s.applyEngines(m, {})
     try {
@@ -331,13 +340,13 @@ export const useStore = create<State>((set, get) => ({
   },
   run: async (op, params) => {
     const s = get()
-    if (params.model === 'moss') {
+    if (params.model === 'moss' || params.model === 'svg') {
       try {
         const busy = isBusy()
         const job = await api.submit(op, params)
         s.upsertJob(job)
         follow(job, busy)
-        if (!s.moss.lockSeed && s.moss.seed !== -1) s.patch('moss', { seed: -1 })
+        if (params.model === 'moss' && !s.moss.lockSeed && s.moss.seed !== -1) s.patch('moss', { seed: -1 })
         return job
       } catch (e: any) {
         s.toast(e.message, 'error')
@@ -374,7 +383,7 @@ export const useStore = create<State>((set, get) => ({
 // Persist a few UI preferences between launches.
 useStore.subscribe((s) => {
   try {
-    localStorage.setItem('mozaic.ui', JSON.stringify({ tool: s.tool, workspace: s.workspace, sampling: s.sampling, create: s.create, moss: s.moss, layout: { ...s.layout, selected: null } }))
+    localStorage.setItem('mozaic.ui', JSON.stringify({ tool: s.tool, sampling: s.sampling, create: s.create, moss: s.moss, layout: { ...s.layout, selected: null }, vectorize: { ...s.vectorize, image: null } }))
   } catch {
     /* storage unavailable */
   }

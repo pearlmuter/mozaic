@@ -1,4 +1,5 @@
-"""MOSS-Image engine: a long-lived worker process (moss_worker.py) in the MOSS engine's Python."""
+"""Engines that run as a long-lived worker process in their own Python: MOSS-Image (moss_worker.py) and
+Unlimited-SVG (svg_worker.py). Both speak the same line-delimited JSON protocol."""
 
 from __future__ import annotations
 
@@ -16,13 +17,12 @@ from .comfy import ComfyError, Interrupted
 
 log = logging.getLogger("mozaic.moss")
 
-WORKER = Path(__file__).parent / "moss_worker.py"
-
-
-class MossEngine:
-    model = "moss"
-
-    def __init__(self) -> None:
+class WorkerEngine:
+    def __init__(self, model: str, title: str, worker: str, venv: Path, log_name: str) -> None:
+        self.model, self.title = model, title
+        self.worker = Path(__file__).parent / worker
+        self.venv = venv
+        self.log_file = config.LOG_DIR / log_name
         self.state = "stopped"  # stopped | setup | starting | ready | error
         self.detail = ""
         self.proc: asyncio.subprocess.Process | None = None
@@ -33,7 +33,7 @@ class MossEngine:
         self._lock = asyncio.Lock()
 
     def status(self) -> dict:
-        return {"model": self.model, "state": self.state, "detail": self.detail, "mode": "moss",
+        return {"model": self.model, "state": self.state, "detail": self.detail, "mode": self.model,
                 "url": "", "managed_pid": self.proc.pid if self.proc and self.proc.returncode is None else None}
 
     def _set_state(self, state: str, detail: str = "") -> None:
@@ -48,22 +48,22 @@ class MossEngine:
         async with self._lock:
             if self.proc and self.proc.returncode is None and self.state == "ready":
                 return
-            if not installer.installers["moss"].ready():
-                self._set_state("setup", "MOSS-Image is still setting up")
+            if not installer.installers[self.model].ready():
+                self._set_state("setup", f"{self.title} is still setting up")
                 return
-            self._set_state("starting", "Starting MOSS engine")
+            self._set_state("starting", f"Starting {self.title}")
             self._ready = asyncio.Event()
-            log_file = open(config.LOG_DIR / "moss.log", "ab")
-            env = dict(os.environ, PYTHONUNBUFFERED="1")
+            log_file = open(self.log_file, "ab")
+            env = dict(os.environ, PYTHONUNBUFFERED="1", HF_HOME=str(config.APP_SUPPORT / "cache" / "huggingface"))
             self.proc = await asyncio.create_subprocess_exec(
-                str(installer.MOSS_VENV / "bin" / "python"), "-u", str(WORKER),
+                str(self.venv / "bin" / "python"), "-u", str(self.worker),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log_file,
                 env=env, cwd=str(config.APP_SUPPORT), start_new_session=True, limit=16 * 1024 * 1024)
             self._reader = asyncio.create_task(self._read())
             try:
                 await asyncio.wait_for(self._ready.wait(), 120)
             except asyncio.TimeoutError:
-                self._set_state("error", f"MOSS engine did not start. See {config.LOG_DIR / 'moss.log'}")
+                self._set_state("error", f"{self.title} did not start. See {self.log_file}")
                 return
             self._set_state("ready", "")
 
@@ -83,10 +83,10 @@ class MossEngine:
         if self.proc is not proc:  # stopped on purpose, or replaced by a newer worker
             return
         for q in self._jobs.values():
-            q.put_nowait({"type": "error", "error": f"MOSS engine exited (code {code}). See {config.LOG_DIR / 'moss.log'}"})
+            q.put_nowait({"type": "error", "error": f"{self.title} exited (code {code}). See {self.log_file}"})
         if self.state != "stopped":
             self._set_state("stopped" if code in (0, -signal.SIGTERM) else "error",
-                            "" if code in (0, -signal.SIGTERM) else f"MOSS engine exited (code {code})")
+                            "" if code in (0, -signal.SIGTERM) else f"{self.title} exited (code {code})")
 
     async def stop(self) -> None:
         proc = self.proc
@@ -114,18 +114,19 @@ class MossEngine:
                 pass
 
     async def ensure_ready(self) -> None:
-        inst = installer.installers["moss"]
+        inst = installer.installers[self.model]
         if not inst.ready():
             if inst.status.state != "running":
-                raise ComfyError("MOSS-Image isn't installed yet. Open Mozaic and pick MOSS-Image to set it up.")
+                raise ComfyError(f"{self.title} isn't installed yet. Open Mozaic and pick {self.title} to set it up.")
             await inst.wait()
         if self.state != "ready" or not self.proc or self.proc.returncode is not None:
             await self.start()
         if self.state != "ready":
-            raise ComfyError(self.detail or "The MOSS engine is not available")
+            raise ComfyError(self.detail or f"{self.title} is not available")
 
     async def run(self, cfg: dict, request: dict, output: Path,
-                  on_event: Callable[[dict], Any] | None = None, job_ref: dict | None = None) -> dict:
+                  on_event: Callable[[dict], Any] | None = None, job_ref: dict | None = None,
+                  cmd: str = "generate") -> dict:
         await self.ensure_ready()
         jid = uuid.uuid4().hex
         q: asyncio.Queue = asyncio.Queue()
@@ -133,14 +134,14 @@ class MossEngine:
         if job_ref is not None:
             job_ref["moss_id"] = jid
         try:
-            self._send({"cmd": "generate", "id": jid, "config": cfg, "request": request, "output": str(output)})
+            self._send({"cmd": cmd, "id": jid, "config": cfg, "request": request, "output": str(output)})
             while True:
                 msg = await q.get()
                 t = msg["type"]
                 if t == "done":
                     return msg
                 if t == "error":
-                    log.error("MOSS job failed: %s", msg.get("trace", msg["error"]))
+                    log.error("%s job failed: %s", self.title, msg.get("trace", msg["error"]))
                     raise ComfyError(msg["error"])
                 if t == "cancelled":
                     raise Interrupted("Cancelled")
@@ -156,11 +157,12 @@ class MossEngine:
 
     def _send(self, msg: dict) -> None:
         if not self.proc or self.proc.returncode is not None or not self.proc.stdin:
-            raise ComfyError("The MOSS engine is not running")
+            raise ComfyError(f"{self.title} is not running")
         self.proc.stdin.write((json.dumps(msg) + "\n").encode())
 
 
-moss_engine = MossEngine()
+moss_engine = WorkerEngine("moss", "MOSS-Image", "moss_worker.py", installer.MOSS_VENV, "moss.log")
+svg_engine = WorkerEngine("svg", "Unlimited-SVG", "svg_worker.py", installer.SVG_VENV, "svg.log")
 
 
 class Engines:
@@ -169,7 +171,7 @@ class Engines:
     def __init__(self) -> None:
         from .comfy import engine as comfy_engine
 
-        self.by_model = {"qwen": comfy_engine, "moss": moss_engine}
+        self.by_model = {"qwen": comfy_engine, "moss": moss_engine, "svg": svg_engine}
         self._switch_lock = asyncio.Lock()
         self.listeners: list[Callable[[dict], Any]] = []
 

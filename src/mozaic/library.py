@@ -6,13 +6,15 @@ import io
 import json
 import shutil
 import sqlite3
+import subprocess
+import tempfile
 import threading
 import time
 import uuid
 from datetime import datetime
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from . import config
 
@@ -27,7 +29,7 @@ CREATE TABLE IF NOT EXISTS assets (
     width INTEGER, height INTEGER,
     has_alpha INTEGER DEFAULT 0,
     source TEXT,            -- generated | edited | imported
-    op TEXT,                -- generate | edit | region | expand | cutout | remix | adjust | transform | import
+    op TEXT,                -- generate | edit | region | expand | cutout | remix | vectorize | adjust | transform | import
     prompt TEXT,
     params TEXT,            -- JSON of the job params that produced it
     parents TEXT,           -- JSON list of asset ids used as inputs
@@ -71,7 +73,19 @@ def _row(r: sqlite3.Row | None) -> dict | None:
     d["hidden"] = bool(d["hidden"])
     d["params"] = json.loads(d["params"] or "{}")
     d["parents"] = json.loads(d["parents"] or "[]")
+    d["kind"] = "svg" if d["path"].endswith(".svg") else "raster"
+    if d["kind"] == "svg":
+        d["preview_path"] = str(svg_preview(d["id"]))
     return d
+
+
+def svg_preview(aid: str) -> Path:
+    """The PNG rendering kept for an SVG asset: thumbnails, and every tool that needs pixels, use it."""
+    return config.APP_SUPPORT / "svg-previews" / f"{aid}.png"
+
+
+def raster_path(a: dict) -> str:
+    return a["preview_path"] if a.get("kind") == "svg" else a["path"]
 
 
 def new_id() -> str:
@@ -92,14 +106,17 @@ def normalize(img: Image.Image) -> tuple[Image.Image, bool]:
 
 def add_image(img: Image.Image, *, source: str, op: str, prompt: str = "", params: dict | None = None,
               parents: list[str] | None = None, job_id: str | None = None, name: str | None = None,
-              hidden: bool = False) -> dict:
+              hidden: bool = False, jpeg: bool = False) -> dict:
     img, has_alpha = normalize(img)
     s = config.load_settings()
     aid = new_id()
     folder = Path(s.library_dir) / (".inputs" if hidden else datetime.now().strftime("%Y-%m"))
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{op}-{aid}.png"
-    img.save(path, "PNG", compress_level=4)
+    path = folder / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{op}-{aid}.{'jpg' if jpeg else 'png'}"
+    if jpeg:
+        img.save(path, "JPEG", quality=95, subsampling=0, icc_profile=img.info.get("icc_profile"))
+    else:
+        img.save(path, "PNG", compress_level=4)
     _thumb(img, aid)
     with _lock:
         db().execute(
@@ -111,10 +128,60 @@ def add_image(img: Image.Image, *, source: str, op: str, prompt: str = "", param
     return get(aid)
 
 
+def add_svg(svg: str, preview: Image.Image, *, prompt: str = "", params: dict | None = None,
+            parents: list[str] | None = None, job_id: str | None = None) -> dict:
+    """Stores an SVG made by Unlimited-SVG. The .svg is the asset's file; its rendering is kept aside."""
+    preview, has_alpha = normalize(preview)
+    s = config.load_settings()
+    aid = new_id()
+    folder = Path(s.library_dir) / datetime.now().strftime("%Y-%m")
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-vectorize-{aid}.svg"
+    path.write_text(svg, encoding="utf-8")
+    pv = svg_preview(aid)
+    pv.parent.mkdir(parents=True, exist_ok=True)
+    preview.save(pv, "PNG", compress_level=4)
+    _thumb(preview, aid)
+    w, h = preview.size
+    try:
+        # The SVG's own size (the source image's), which the preview may have been scaled down from.
+        import re
+
+        m = re.match(r'<svg\b[^>]*?\swidth="(\d+)"[^>]*?\sheight="(\d+)"', svg)
+        if m:
+            w, h = int(m.group(1)), int(m.group(2))
+    except Exception:
+        pass
+    with _lock:
+        db().execute(
+            "INSERT INTO assets (id, path, name, width, height, has_alpha, source, op, prompt, params, parents, job_id, hidden, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (aid, str(path), "", w, h, int(has_alpha), "generated", "vectorize", prompt, json.dumps(params or {}),
+             json.dumps(parents or []), job_id, 0, time.time()))
+        db().commit()
+    return get(aid)
+
+
+def _is_heic(data: bytes) -> bool:
+    return data[4:8] == b"ftyp" and data[8:12] in (b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1")
+
+
+def _heic_to_jpeg(data: bytes) -> bytes:
+    """Pillow can't read HEIC, but macOS can."""
+    with tempfile.TemporaryDirectory() as tmp:
+        src, dest = Path(tmp) / "in.heic", Path(tmp) / "out.jpg"
+        src.write_bytes(data)
+        subprocess.run(["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "best", str(src), "--out", str(dest)],
+                       check=True, capture_output=True)
+        return dest.read_bytes()
+
+
 def import_bytes(data: bytes, name: str = "", hidden: bool = False) -> dict:
-    img = Image.open(io.BytesIO(data))
-    img.load()
-    return add_image(img, source="imported", op="import", name=name, hidden=hidden)
+    heic = _is_heic(data)
+    img = Image.open(io.BytesIO(_heic_to_jpeg(data) if heic else data))
+    # Cameras often store a turned photo plus a tag saying so; the library keeps the pixels upright instead.
+    img = ImageOps.exif_transpose(img)
+    return add_image(img, source="imported", op="import", name=name, hidden=hidden, jpeg=heic)
 
 
 def _thumb(img: Image.Image, aid: str) -> None:
@@ -128,9 +195,9 @@ def thumb_path(aid: str) -> Path | None:
     if p.exists():
         return p
     a = get(aid)
-    if not a or not Path(a["path"]).exists():
+    if not a or not Path(raster_path(a)).exists():
         return None
-    with Image.open(a["path"]) as img:
+    with Image.open(raster_path(a)) as img:
         _thumb(img, aid)
     return p
 
@@ -143,7 +210,7 @@ def open_image(aid: str) -> Image.Image:
     a = get(aid)
     if not a:
         raise KeyError(f"Unknown image id {aid}")
-    img = Image.open(a["path"])
+    img = Image.open(raster_path(a))
     img.load()
     return img
 
@@ -181,6 +248,33 @@ def update(aid: str, **fields) -> dict | None:
     return get(aid)
 
 
+def _trash_path(p: Path) -> Path:
+    trash_dir = Path.home() / ".Trash"
+    dest = trash_dir / p.name
+    return trash_dir / f"{p.stem}-{int(time.time())}{p.suffix}" if dest.exists() else dest
+
+
+def overwrite(aid: str, img: Image.Image) -> dict:
+    """Saves new pixels over an image, same id and file. The previous version goes to the macOS Trash."""
+    a = get(aid)
+    if a["kind"] == "svg":
+        raise ValueError("An SVG can't be saved over with pixels. Save the edit as a new image instead.")
+    p = Path(a["path"])
+    img, has_alpha = normalize(img)
+    tmp = p.with_name(f".{p.name}.tmp")
+    if p.suffix == ".jpg":
+        img.save(tmp, "JPEG", quality=95, subsampling=0, icc_profile=img.info.get("icc_profile"))
+    else:
+        img.save(tmp, "PNG", compress_level=4)
+    shutil.copy2(p, _trash_path(p))
+    tmp.replace(p)
+    _thumb(img, aid)
+    with _lock:
+        db().execute("UPDATE assets SET width=?, height=?, has_alpha=? WHERE id=?", (img.width, img.height, int(has_alpha), aid))
+        db().commit()
+    return get(aid)
+
+
 def trash(aid: str) -> bool:
     """Moves the file to the macOS Trash (recoverable) and drops it from the index."""
     a = get(aid)
@@ -188,12 +282,9 @@ def trash(aid: str) -> bool:
         return False
     p = Path(a["path"])
     if p.exists():
-        trash_dir = Path.home() / ".Trash"
-        dest = trash_dir / p.name
-        if dest.exists():
-            dest = trash_dir / f"{p.stem}-{int(time.time())}{p.suffix}"
-        shutil.move(str(p), dest)
+        shutil.move(str(p), _trash_path(p))
     (config.THUMB_DIR / f"{aid}.webp").unlink(missing_ok=True)
+    svg_preview(aid).unlink(missing_ok=True)
     with _lock:
         db().execute("DELETE FROM assets WHERE id=?", (aid,))
         db().commit()

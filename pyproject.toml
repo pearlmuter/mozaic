@@ -1,7 +1,7 @@
 [project]
 name = "mozaic"
 version = "0.1.0"
-description = "A local Mac image studio for Qwen Image 2.1 and MOSS-Image, with an MCP server for AI agents."
+description = "A local Mac image studio for Qwen Image 2.1, MOSS-Image and Unlimited-SVG, with an MCP server for AI agents."
 license = "MIT"
 requires-python = ">=3.12"
 dependencies = [

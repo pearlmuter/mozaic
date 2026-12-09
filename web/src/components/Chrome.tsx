@@ -9,7 +9,7 @@ export function TopBar() {
   const engine = useStore((s) => s.engine)
   const setup = useStore((s) => s.setup)
   const activeModel = useStore((s) => s.activeModel)
-  const settingUp = (activeModel === 'moss' || engine?.mode === 'bundled') && !!setup && setup.state !== 'ready'
+  const settingUp = (activeModel !== 'qwen' || engine?.mode === 'bundled') && !!setup && setup.state !== 'ready'
   const connected = useStore((s) => s.connected)
   const jobs = useStore((s) => s.jobs)
   const set = useStore((s) => s.set)
@@ -189,6 +189,7 @@ function QueuePanel() {
           <div className="qtitle">
             {t.name}
             {j.params.model === 'moss' && <span className="badge">MOSS</span>}
+            {j.params.model === 'svg' && <span className="badge">SVG</span>}
             {j.source === 'agent' && (
               <span className="badge" title="Queued by an AI agent over MCP">
                 <Bot size={11} /> Agent
@@ -274,11 +275,12 @@ function ModelPicker() {
   const titles: Record<Workspace, string> = {
     qwen: busy ? 'Switching waits for the running job' : 'Only one model is loaded at a time',
     moss: busy ? 'Switching waits for the running job' : 'Only one model is loaded at a time',
+    svg: busy ? 'Switching waits for the running job' : 'Unlimited-SVG: turn images into editable SVG',
     traditional: 'Crop, adjust and resize without a model. Queued jobs keep running.',
   }
   return (
     <div className="model-picker">
-      {(['qwen', 'moss', 'traditional'] as Workspace[]).map((m) => (
+      {(['traditional', 'qwen', 'moss', 'svg'] as Workspace[]).map((m) => (
         <button key={m} className={workspace === m ? 'on' : ''} title={titles[m]} onClick={() => setWorkspace(m)}>
           {WORKSPACE_NAMES[m]}
         </button>

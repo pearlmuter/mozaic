@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
 import { api } from './api'
-import { MODEL_TOOLS, useStore, type Tool } from './store'
+import { MODEL_TOOLS, useStore, type ModelId, type Tool } from './store'
 import { Filmstrip, LibraryGrid, Picker, Rail, Toasts, TopBar } from './components/Chrome'
 import { Inspector, runTool } from './components/Inspector'
+import { saveOverImage } from './components/Traditional'
 import { Viewer } from './components/Viewer'
 import { SettingsModal } from './components/Settings'
 import { SetupScreen } from './components/Setup'
@@ -33,7 +34,7 @@ function useEvents() {
           e.jobs.forEach((j: any) => st.upsertJob(j))
           if (e.engines[e.active_model]?.state === 'ready') st.loadModels()
         } else if (e.type === 'engine') {
-          const wasReady = st.engines[e.model as 'qwen' | 'moss']?.state === 'ready'
+          const wasReady = st.engines[e.model as ModelId]?.state === 'ready'
           st.applyEngines(st.activeModel, { [e.model]: e.engine })
           if (e.model === st.activeModel && e.engine.state === 'ready' && !wasReady) st.loadModels()
         } else if (e.type === 'setup') st.applyEngines(st.activeModel, {}, { [e.model]: e.setup })
@@ -64,6 +65,11 @@ function useShortcuts() {
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
         e.preventDefault()
         if (s.view === 'studio') runTool(s.tool)
+        return
+      }
+      if (e.metaKey && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        if (s.view === 'studio' && s.workspace === 'traditional') saveOverImage()
         return
       }
       if (e.metaKey && e.key === ',') {
@@ -196,7 +202,7 @@ export default function App() {
       {view === 'studio' && <Inspector />}
       {view === 'studio' && <Filmstrip />}
       <Picker />
-      {setup && setup.state !== 'ready' && (activeModel === 'moss' || engine?.mode === 'bundled') && <SetupScreen />}
+      {setup && setup.state !== 'ready' && (activeModel !== 'qwen' || engine?.mode === 'bundled') && <SetupScreen />}
       <SettingsModal />
       <Toasts />
       {dropping && (

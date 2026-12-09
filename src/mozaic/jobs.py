@@ -7,20 +7,22 @@ import base64
 import io
 import logging
 import math
+import os
 import random
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from PIL import Image
 
 from . import config, estimate, graphs, imaging, installer, library
 from .comfy import ComfyError, Interrupted, engine
-from .moss import engines, moss_engine
+from .moss import engines, moss_engine, svg_engine
 
 log = logging.getLogger("mozaic.jobs")
 
-OPS = ("generate", "edit", "region", "expand", "cutout", "remix")
+OPS = ("generate", "edit", "region", "expand", "cutout", "remix", "vectorize")
 MAX_REFS = 10
 MAX_AREA = 2048 * 2048
 MAX_SIDE = 2752
@@ -45,7 +47,7 @@ class Job:
     count: int = 1
     source: str = "app"  # app | agent (MCP)
     prompt_id: str | None = None
-    moss_id: str | None = None
+    moss_id: str | None = None  # the job's id in a worker engine (MOSS-Image or Unlimited-SVG)
     cancel_requested: bool = False
     pause_requested: bool = False
     completed: int = 0  # images finished; a paused job resumes with the next one
@@ -225,7 +227,7 @@ class JobQueue:
 
     async def _interrupt(self, job: Job) -> None:
         if job.moss_id:
-            moss_engine.cancel(job.moss_id)
+            engines.get(job_model(job)).cancel(job.moss_id)
         elif job.prompt_id:
             await engine.interrupt(job.prompt_id)
 
@@ -366,9 +368,9 @@ class JobQueue:
         a = library.get(aid)
         if not a:
             raise ValueError(f"Unknown image id {aid}")
-        key = f"{aid}@{engine.started_at}"
+        key = f"{aid}@{engine.started_at}@{os.path.getmtime(a['path'])}"  # the file changes when edits are saved over it
         if key not in self._uploaded:
-            with open(a["path"], "rb") as f:
+            with open(library.raster_path(a), "rb") as f:
                 self._uploaded[key] = await engine.upload_image(f.read(), f"mozaic_{aid}.png")
         return self._uploaded[key], a["has_alpha"]
 
@@ -452,11 +454,15 @@ def _seed(v: Any) -> int:
 
 
 def job_model(job: Job) -> str:
+    if job.op == "vectorize":
+        return "svg"
     return "moss" if job.op == "generate" and job.params.get("model") == "moss" else "qwen"
 
 
 def validate(op: str, p: dict) -> dict:
     s = config.load_settings()
+    if op == "vectorize":
+        return validate_vectorize(p)
     if op == "generate" and (p.get("model") or s.active_model) == "moss":
         return validate_moss(p)
     p["model"] = "qwen"
@@ -901,9 +907,97 @@ async def run_moss_generate(q: JobQueue, job: Job) -> None:
         out.unlink(missing_ok=True)
 
 
+# ---------- Unlimited-SVG ----------
+
+# Baidu's advice: low temperature (0-0.3) where geometry and text must be exact (logos, diagrams, charts, CAD),
+# higher (0.5-0.8) for photos and natural scenes, where greedy decoding tends to repeat itself.
+SVG_KINDS = {"graphic": 0.0, "diagram": 0.2, "illustration": 0.4, "photo": 0.7}
+SVG_MAX_TOKENS = 30000
+
+
+def validate_vectorize(p: dict) -> dict:
+    _need(p.get("image"))
+    p["model"] = "svg"
+    p["kind"] = p.get("kind") or "graphic"
+    if p["kind"] not in SVG_KINDS:
+        raise ValueError(f"kind must be one of: {', '.join(SVG_KINDS)}")
+    t = p.get("temperature")
+    p["temperature"] = SVG_KINDS[p["kind"]] if t is None or t == "" else max(0.0, min(2.0, float(t)))
+    p["max_tokens"] = max(500, min(SVG_MAX_TOKENS, int(p.get("max_tokens") or SVG_MAX_TOKENS)))
+    p["count"] = max(1, min(8, int(p.get("count") or 1)))
+    if p["count"] > 1 and p["temperature"] == 0:
+        p["count"] = 1  # greedy decoding gives the same SVG every time
+    p["seed"] = _seed(p.get("seed", -1)) % 2**31
+    return p
+
+
+async def run_vectorize(q: JobQueue, job: Job) -> None:
+    p = job.params
+    src = library.get(p["image"])
+    cfg = {"model_dir": str(installer.SVG_DIR), "precision": "bf16",
+           "archive_dir": str(config.APP_SUPPORT / "cache" / "svg-archive")}
+    out_dir = config.APP_SUPPORT / "svg-out"
+    expected = estimate.steps("vectorize", p)
+    notes, drawn = [], []
+    for i in job.images():
+        seed = p["seed"] + i
+        job.index, job.step, job.steps = i, 0, expected
+        job.step_clock, job.image_started_at = None, time.time()
+        job.phase = "Queued in engine"
+        q._changed(job)
+
+        def on_event(msg: dict, i=i) -> None:
+            if msg["type"] == "phase":
+                job.phase = msg["phase"]
+            elif msg["type"] == "progress":
+                # An SVG's length isn't known in advance: the estimate grows once the drawing runs past it.
+                job.step = msg["tokens"]
+                job.steps = max(expected, int(job.step * 1.15))
+                job.step_clock = job.step_clock or (job.step, time.time())
+                job.phase = f"Drawing · {job.step:,} tokens" + (f" · {msg['rate']:.0f}/s" if msg.get("rate") else "")
+            elif msg["type"] == "partial":
+                now = time.time()
+                if now - q._last_preview > 1.0:
+                    q._last_preview = now
+                    bus.publish({"type": "preview", "job_id": job.id, "image": "data:image/svg+xml;base64,"
+                                 + base64.b64encode(msg["svg"].encode()).decode()})
+                return
+            frac = job.step / job.steps if job.steps else 0.0
+            job.progress = min(0.99, (i + frac * 0.95) / max(1, job.count))
+            q._changed(job)
+
+        request = {"image": library.raster_path(src), "temperature": p["temperature"], "max_tokens": p["max_tokens"],
+                   "seed": seed}
+        out = out_dir / f"{job.id}-{i}.svg"
+        ref: dict = {}
+        task = asyncio.create_task(svg_engine.run(cfg, request, out, on_event, ref, cmd="vectorize"))
+        while not task.done():
+            job.moss_id = ref.get("moss_id")
+            if job.stopping and job.moss_id:
+                svg_engine.cancel(job.moss_id)
+            await asyncio.sleep(0.2)
+        done = await task
+        png = Image.open(done["png"])
+        png.load()
+        drawn.append(done["tokens"])
+        params = dict(p, seed=seed, tokens=done["tokens"], truncated=done["truncated"])
+        if done.get("note"):
+            params["note"] = done["note"]
+            notes.append(done["note"])
+        asset = library.add_svg(out.read_text(encoding="utf-8"), png, prompt=src.get("prompt") or src.get("name") or "",
+                                params=params, parents=[p["image"]], job_id=job.id)
+        job.outputs.append(asset["id"])
+        bus.publish({"type": "asset", "asset": asset})
+        out.unlink(missing_ok=True)
+        Path(done["png"]).unlink(missing_ok=True)
+    job.text = notes[0] if notes else None
+    if drawn:
+        p["tokens_per_image"] = round(sum(drawn) / len(drawn))
+
+
 RUNNERS = {
     "generate": run_generate, "edit": run_edit, "region": run_region, "expand": run_expand,
-    "cutout": run_cutout, "remix": run_remix,
+    "cutout": run_cutout, "remix": run_remix, "vectorize": run_vectorize,
 }
 
 queue = JobQueue()

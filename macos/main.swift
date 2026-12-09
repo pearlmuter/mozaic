@@ -1,9 +1,11 @@
 // Mozaic.app: a native window around the Mozaic UI.
 // It sets up a private Python environment on first launch, starts the Mozaic server (which installs
 // and runs its own ComfyUI), shows the UI in a WKWebView, and shuts everything down on quit.
-// If a Mozaic server is already running it just connects to it.
+// If a Mozaic server is already running it connects to it, unless that server is from another build
+// and idle: then it replaces it, so a new build always takes effect.
 
 import Cocoa
+import UniformTypeIdentifiers
 import WebKit
 
 let port = 47811
@@ -84,6 +86,35 @@ final class Backend {
         URLSession.shared.dataTask(with: req) { _, resp, _ in
             completion((resp as? HTTPURLResponse)?.statusCode == 200)
         }.resume()
+    }
+
+    /// The status of the server already on the port, if there is one.
+    func runningStatus(completion: @escaping ([String: Any]?) -> Void) {
+        var req = URLRequest(url: baseURL.appendingPathComponent("api/status"))
+        req.timeoutInterval = 1.5
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return completion(nil) }
+            completion(data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:])
+        }.resume()
+    }
+
+    /// True for a server left by another build, such as a headless one kept alive by MCP. Dev servers report
+    /// no build and are kept; so is a server with jobs under way, which the next launch replaces instead.
+    func isStale(_ status: [String: Any]) -> Bool {
+        guard let build = status["build"] as? String, status["pid"] is Int else { return false }
+        return build != buildID && status["busy"] as? Bool != true
+    }
+
+    /// Asks a server this app didn't start to shut down, then waits a little. Blocking.
+    func stopRunning(_ status: [String: Any]) {
+        guard let pid = (status["pid"] as? Int).map({ pid_t($0) }) else { return }
+        kill(pid, SIGINT)
+        var deadline = Date().addingTimeInterval(12)
+        while kill(pid, 0) == 0 && Date() < deadline { usleep(100_000) }
+        guard kill(pid, 0) == 0 else { return }
+        kill(pid, SIGTERM)
+        deadline = Date().addingTimeInterval(5)
+        while kill(pid, 0) == 0 && Date() < deadline { usleep(100_000) }
     }
 
     private func logHandle(_ name: String) throws -> FileHandle {
@@ -193,13 +224,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
 
-        backend.isRunning { running in
-            if running {
+        backend.runningStatus { status in
+            if let status, !self.backend.isStale(status) {
                 DispatchQueue.main.async { self.waitForServer() }
                 return
             }
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
+                    if let status { self.backend.stopRunning(status) }
                     if self.backend.needsSetup {
                         DispatchQueue.main.async {
                             self.webView.loadHTMLString(Self.splash("Preparing Mozaic…<br><span style='opacity:.6'>One-time setup, about a minute.</span>"), baseURL: nil)
@@ -251,7 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
             guard let path = body["path"] as? String else { return }
             let panel = NSSavePanel()
             panel.nameFieldStringValue = (body["name"] as? String) ?? URL(fileURLWithPath: path).lastPathComponent
-            panel.allowedContentTypes = [.png]
+            panel.allowedContentTypes = [UTType(filenameExtension: URL(fileURLWithPath: path).pathExtension) ?? .png]
             panel.beginSheetModal(for: window) { resp in
                 guard resp == .OK, let dest = panel.url else { return }
                 try? FileManager.default.removeItem(at: dest)
@@ -263,7 +295,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
             guard let path = body["path"] as? String, let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
             let pb = NSPasteboard.general
             pb.clearContents()
-            pb.setData(data, forType: .png)
+            if path.hasSuffix(".png") { pb.setData(data, forType: .png) }
+            if path.hasSuffix(".svg") {
+                // The code for editors and design apps that paste SVG, plus the picture (below) for everything else.
+                pb.setData(data, forType: NSPasteboard.PasteboardType("public.svg-image"))
+                pb.setString(String(decoding: data, as: UTF8.self), forType: .string)
+            }
             if let img = NSImage(data: data), let tiff = img.tiffRepresentation { pb.setData(tiff, forType: .tiff) }
         case "dragRegions":
             let rects = (body["rects"] as? [[Double]]) ?? []

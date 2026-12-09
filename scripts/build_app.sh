@@ -27,6 +27,7 @@ rsync -a --exclude '__pycache__' --exclude '*.pyc' src "$RES/backend/"
 rm -rf "$RES/backend/src/mozaic/web"
 cp -R web/dist "$RES/backend/src/mozaic/web"
 echo "$BUILD_ID" > "$RES/build-id.txt"
+echo "$BUILD_ID" > "$RES/backend/src/mozaic/build-id.txt"
 
 echo "• uv $UV_VERSION"
 UV_CACHE="$ROOT/build/uv-$UV_VERSION"

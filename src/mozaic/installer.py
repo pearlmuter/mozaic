@@ -1,12 +1,14 @@
 """First-run setup: installs each model's engine and fetches its weights.
 
 Everything lands in ~/Library/Application Support/Mozaic, so Mozaic doesn't depend on any other
-install. Two models, each with its own installer:
+install. Three models, each with its own installer:
 
 - Qwen Image 2.1 runs on Mozaic's own ComfyUI (Python + PyTorch). Model files that already exist
   elsewhere on the disk (for example from Comfy Desktop) are hard-linked instead of downloaded: no
   extra space, and they survive the other app being uninstalled.
 - MOSS-Image runs on MLX through moss-image-mlx, in its own Python environment.
+- Unlimited-SVG (image to SVG) runs on MLX through unlimited-svg-mlx, also in its own environment, from
+  Baidu's original checkpoint.
 """
 
 from __future__ import annotations
@@ -52,6 +54,12 @@ MOSS_BASE_TRANSFORMER = MOSS_DIR / "MOSS-Image-Base-MLX-8bit" / "transformer"
 MOSS_TURBO_STUDENT = MOSS_DIR / "turbo" / "turbo_student.safetensors"
 MOSS_TURBO_DESTRIPE = MOSS_DIR / "turbo" / "moss_sft_destripe_top64_bf16.safetensors"
 
+# Unlimited-SVG: MLX
+SVG_PACKAGES = ("unlimited-svg-mlx==0.2.0", "resvg-py==0.5.0")
+SVG_ENGINE_DIR = config.APP_SUPPORT / "svg-engine"
+SVG_VENV = SVG_ENGINE_DIR / "venv"
+SVG_DIR = MODELS_DIR / "unlimited-svg"
+
 MIN_RAM_GB = 32
 
 
@@ -88,8 +96,13 @@ QWEN_FILES = [
               "bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9", "VAE", ("vae",)),
 ]
 
-MOSS_FILES = [ModelFile(f["rel"], f["url"], f["size"], f["sha256"], f["label"])
-              for f in json.loads((ENGINE_FILES / "moss_manifest.json").read_text())]
+def _manifest(name: str) -> list[ModelFile]:
+    return [ModelFile(f["rel"], f["url"], f["size"], f["sha256"], f["label"])
+            for f in json.loads((ENGINE_FILES / name).read_text())]
+
+
+MOSS_FILES = _manifest("moss_manifest.json")
+SVG_FILES = _manifest("svg_manifest.json")
 
 
 def _stamp(*parts: str | bytes) -> str:
@@ -210,6 +223,9 @@ class Installer:
     engine_label = ""
     engine_bytes = 0
     files: list[ModelFile] = []
+    min_ram_gb = MIN_RAM_GB
+    needs_gb = 20
+    engine_dir: Path = ENGINE_DIR
 
     def __init__(self) -> None:
         self.status = SetupStatus(model=self.model, title=self.title, engine_label=self.engine_label,
@@ -258,14 +274,50 @@ class Installer:
         s.warnings = []
         if platform.machine() != "arm64":
             s.warnings.append("Mozaic needs a Mac with Apple Silicon (M1 or later).")
-        if s.ram_gb and s.ram_gb < MIN_RAM_GB:
-            s.warnings.append(f"This Mac has {s.ram_gb:.0f} GB of memory. {self.title} needs about 20 GB free, "
-                              "so expect it to be slow or fail.")
+        if s.ram_gb and s.ram_gb < self.min_ram_gb:
+            s.warnings.append(f"This Mac has {s.ram_gb:.0f} GB of memory. {self.title} needs about "
+                              f"{self.needs_gb} GB free, so expect it to be slow or fail.")
         if s.state not in ("running", "error"):
             s.state = "ready" if s.engine_ready and s.models_ready else "idle"
 
     def public(self) -> dict:
-        return asdict(self.status)
+        return asdict(self.status) | {"installed_bytes": self.installed_bytes(), "total_bytes": self.total_bytes()}
+
+    def total_bytes(self) -> int:
+        return sum(m.size for m in self.files) + self.engine_bytes
+
+    def installed_bytes(self) -> int:
+        n = 0
+        for m in self.files:
+            for p in (m.path, m.path.with_name(m.name + ".part")):
+                if p.exists():
+                    n += p.stat().st_size
+        return n
+
+    async def remove(self) -> None:
+        """Deletes this model's files and its engine, so it can be downloaded again later. Files hard-linked
+        from another app only lose this link; that app's copy stays. Other files in the model folders (such
+        as LoRAs) are left alone."""
+        await self.cancel()
+        def run() -> None:
+            for m in self.files:
+                for p in (m.path, m.path.with_name(m.name + ".part")):
+                    p.unlink(missing_ok=True)
+                d = m.path.parent
+                while d != MODELS_DIR and MODELS_DIR in d.parents:
+                    try:
+                        d.rmdir()  # only when empty
+                    except OSError:
+                        break
+                    d = d.parent
+            shutil.rmtree(self.engine_dir, ignore_errors=True)
+        await asyncio.to_thread(run)
+        s = self.status
+        s.files = []
+        s.state, s.step, s.detail, s.error = "idle", "", "", None
+        s.engine_progress, s.downloaded = 0.0, 0
+        self.refresh()
+        self._emit(True)
 
     def _emit(self, force: bool = False) -> None:
         now = time.time()
@@ -531,6 +583,7 @@ class MossInstaller(Installer):
     engine_bytes = 600_000_000
     files = MOSS_FILES
     stamp_file = MOSS_ENGINE_DIR / "installed.json"
+    engine_dir = MOSS_ENGINE_DIR
 
     @staticmethod
     def stamp() -> str:
@@ -548,6 +601,37 @@ class MossInstaller(Installer):
         await self._uv(uv, ["pip", "install", "--python", str(MOSS_VENV / "bin" / "python"), MOSS_PACKAGE,
                             "-c", "moss-constraints.txt"], 0.2, 0.98, cwd=ENGINE_FILES)
         self.stamp_file.write_text(json.dumps({"stamp": self.stamp(), "package": MOSS_PACKAGE,
+                                               "installed_at": time.time()}))
+        self._engine_step(1.0, "Engine installed")
+
+
+class SvgInstaller(Installer):
+    model = "svg"
+    title = "Unlimited-SVG"
+    engine_label = "Python and MLX"
+    engine_bytes = 500_000_000
+    files = SVG_FILES
+    stamp_file = SVG_ENGINE_DIR / "installed.json"
+    engine_dir = SVG_ENGINE_DIR
+    min_ram_gb = 16
+    needs_gb = 10
+
+    @staticmethod
+    def stamp() -> str:
+        return _stamp(*SVG_PACKAGES, (ENGINE_FILES / "svg-constraints.txt").read_bytes())
+
+    def engine_ready(self) -> bool:
+        return _stamp_ok(self.stamp_file, self.stamp()) and (SVG_VENV / "bin" / "python").exists()
+
+    async def install_engine(self, uv: str) -> None:
+        SVG_ENGINE_DIR.mkdir(parents=True, exist_ok=True)
+        self._engine_step(0.05, f"Installing Python {PYTHON_VERSION}")
+        shutil.rmtree(SVG_VENV, ignore_errors=True)
+        await self._uv(uv, ["venv", str(SVG_VENV), "--python", PYTHON_VERSION], 0.05, 0.2)
+        self._engine_step(0.2, "Installing MLX and unlimited-svg-mlx")
+        await self._uv(uv, ["pip", "install", "--python", str(SVG_VENV / "bin" / "python"), *SVG_PACKAGES,
+                            "-c", "svg-constraints.txt"], 0.2, 0.98, cwd=ENGINE_FILES)
+        self.stamp_file.write_text(json.dumps({"stamp": self.stamp(), "packages": SVG_PACKAGES,
                                                "installed_at": time.time()}))
         self._engine_step(1.0, "Engine installed")
 
@@ -571,7 +655,7 @@ def _extract_root(archive: Path, dest: Path) -> None:
             tar.extract(mem, dest, filter="data")
 
 
-installers: dict[str, Installer] = {"qwen": QwenInstaller(), "moss": MossInstaller()}
+installers: dict[str, Installer] = {"qwen": QwenInstaller(), "moss": MossInstaller(), "svg": SvgInstaller()}
 installer = installers["qwen"]
 
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
-  Brush, Circle, Columns2, Copy, Download, Eraser, FolderOpen, Lasso, Loader2, Maximize, Minus, Plus, RotateCcw,
+  Brush, Circle, Columns2, Copy, Download, Eraser, FolderOpen, Lasso, Loader2, Maximize, Minus, Plus, RotateCcw, RotateCw,
   Scan, Square, Star, Trash2, Undo2, X, ImageUp, History, ImagePlus,
 } from 'lucide-react'
 import { api, fileUrl, native } from '../api'
@@ -8,7 +8,7 @@ import { useStore, type Tool } from '../store'
 import { clearMask, fillShape, invertMask, maskCanvas, snapshot, strokeDone, strokeLine, undo } from './maskState'
 import { reuseSettings, straighten, TOOL_ICONS, TOOL_NAMES } from './actions'
 import { LayoutCanvas } from './LayoutCanvas'
-import { AdjustCanvas } from './Traditional'
+import { AdjustCanvas, rotateNow } from './Traditional'
 
 type Pt = { x: number; y: number }
 
@@ -250,7 +250,8 @@ export function Viewer() {
 
   const src = showLive ? (previewSrc ?? (liveInput ? fileUrl(liveInput.id) : undefined)) : asset ? fileUrl(asset.id) : undefined
   // Qwen's live preview is one colour per 16×16 block; soften it so it reads as a draft rather than noise.
-  const previewBlur = previewSrc && natural.w ? Math.min(12, (W / natural.w) * 0.45) : 0
+  // Unlimited-SVG's preview is the real drawing so far, so it stays sharp.
+  const previewBlur = previewSrc && natural.w && liveJob?.op !== 'vectorize' ? Math.min(12, (W / natural.w) * 0.45) : 0
   const showCompare = compare && !!parent && !showLive && !painting && !expanding && !adjusting
 
   if (tool === 'layout' && !showLive && layoutView === 'edit') return <LayoutCanvas />
@@ -402,8 +403,10 @@ export function Viewer() {
             {asset.has_alpha ? ' · alpha' : ''}
             {asset.params?.model === 'moss' ? ` · MOSS ${asset.params.checkpoint === 'base' ? 'Base' : 'SFT'}` : ''}
             {asset.params?.crop_only ? ` · ${asset.params.angle ? `straightened ${asset.params.angle > 0 ? '+' : ''}${asset.params.angle}°` : 'cropped'}` : ''}
-            {asset.params?.seed !== undefined && !asset.params.crop_only ? ` · seed ${asset.params.seed}` : ''}
+            {asset.kind === 'svg' ? ` · SVG · ${(asset.params?.tokens ?? 0).toLocaleString()} tokens · temperature ${asset.params?.temperature ?? 0}` : ''}
+            {asset.params?.seed !== undefined && !asset.params.crop_only && !(asset.op === 'vectorize' && !asset.params.temperature) ? ` · seed ${asset.params.seed}` : ''}
             {asset.params?.crop_only ? '' : asset.params?.turbo ? ' · turbo' : asset.params?.steps ? ` · ${asset.params.steps} steps` : ''}
+            {asset.params?.note ? <div className="hint">{asset.params.note}</div> : null}
           </div>
         </div>
       )}
@@ -523,8 +526,18 @@ function ImageToolbar({ tool }: { tool: Tool }) {
           {TOOL_ICONS[t](14)} {TOOL_NAMES[t]}
         </button>
       ))}
+      {workspace === 'traditional' && (
+        <>
+          <button className="btn sm icon ghost" title="Rotate 90° left (saves a copy)" onClick={() => rotateNow(a.id, -90)}>
+            <RotateCcw size={15} />
+          </button>
+          <button className="btn sm icon ghost" title="Rotate 90° right (saves a copy)" onClick={() => rotateNow(a.id, 90)}>
+            <RotateCw size={15} />
+          </button>
+        </>
+      )}
       {workspace !== 'traditional' && (
-        <button className="btn sm ghost" title="Crop, adjust or resize this image with the traditional tools" onClick={() => (setWorkspace('traditional'), useImage('adjust', a.id))}>
+        <button className="btn sm ghost" title="Crop, adjust or resize this image in the Edit tab" onClick={() => (setWorkspace('traditional'), useImage('adjust', a.id))}>
           {TOOL_ICONS.adjust(14)} Adjust
         </button>
       )}
@@ -548,11 +561,11 @@ function ImageToolbar({ tool }: { tool: Tool }) {
       </button>
       <button
         className="btn sm icon ghost"
-        title="Copy image"
+        title={a.kind === 'svg' ? 'Copy the SVG (pastes as code or as a vector in design apps)' : 'Copy image'}
         onClick={async () => {
           try {
             await native.copyImage(a)
-            toast('Copied to clipboard', 'success')
+            toast(a.kind === 'svg' ? 'SVG copied' : 'Copied to clipboard', 'success')
           } catch (e: any) {
             toast(e.message, 'error')
           }

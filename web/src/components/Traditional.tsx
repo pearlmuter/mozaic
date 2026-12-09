@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { FlipHorizontal2, FlipVertical2, Link2, Link2Off, RotateCcw, RotateCw, Ruler, Wand } from 'lucide-react'
-import { api, fileUrl } from '../api'
+import { api, fileUrl, markSavedOver } from '../api'
 import { assetOf, ensureAsset, useStore, type Tool } from '../store'
 import { autoTone, describe, developer, isNeutral, NEUTRAL, pickAdjustments, type Adjustments, type Histogram } from '../develop'
 import { covered, fitCrop } from '../reframe'
-import { straighten } from './actions'
+import { straighten, TOOL_NAMES } from './actions'
 import { ImageSlot, Slider, Toggle } from './ui'
 
 function Title({ title, sub }: { title: string; sub: string }) {
@@ -27,6 +27,18 @@ async function transformNow(body: { rotate?: number; flip?: 'h' | 'v' }) {
     const a = await api.transform(id, body)
     s.upsertAsset(a)
     s.useImage('crop', a.id)
+  } catch (e: any) {
+    s.toast(e.message, 'error')
+  }
+}
+
+/** Saves a copy turned by quarter turns and keeps working on that one in the current tool. */
+export async function rotateNow(id: string, rotate: number) {
+  const s = useStore.getState()
+  try {
+    const a = await api.transform(id, { rotate })
+    s.upsertAsset(a)
+    s.useImage(s.tool, a.id)
   } catch (e: any) {
     s.toast(e.message, 'error')
   }
@@ -106,7 +118,7 @@ export function CropPanel() {
       <button className="btn sm ghost" disabled={!a || !(f.left || f.right || f.top || f.bottom || f.angle)} onClick={() => (refit(), p({ left: 0, top: 0, right: 0, bottom: 0, angle: 0, ratio: null }))}>
         Reset crop
       </button>
-      <div className="tip">Crops are instant and keep the full resolution. To add canvas around a photo instead, use Expand in Qwen Image.</div>
+      <div className="tip">Crops are instant and keep the full resolution. To add canvas around a photo instead, use Expand in Qwen.</div>
     </>
   )
 }
@@ -235,10 +247,10 @@ export function AdjustCanvas({ id, w, h }: { id: string; w: number; h: number })
   const [ready, setReady] = useState(false)
   const histTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
 
+  const src = fileUrl(id)
   useEffect(() => {
     let alive = true
     setReady(false)
-    const src = fileUrl(id)
     developer
       .load(src)
       .then(() => {
@@ -254,7 +266,7 @@ export function AdjustCanvas({ id, w, h }: { id: string; w: number; h: number })
     return () => {
       alive = false
     }
-  }, [id, w, h, toast])
+  }, [src, w, h, toast])
 
   useEffect(() => {
     if (!ready) return
@@ -374,6 +386,40 @@ export async function runTraditional(tool: Tool) {
     s.upsertAsset(out)
     s.useImage('resize', out.id)
     return out
+  } catch (e: any) {
+    s.toast(e.message, 'error')
+  }
+}
+
+/** ⌘S: saves the pending crop, adjustments or resize over the image being edited, instead of making a copy. */
+export async function saveOverImage() {
+  const s = useStore.getState()
+  const tool = s.tool
+  const why = canRunTraditional(tool)
+  if (why) return s.toast(why, 'info')
+  // Each tool keeps its own image, which can differ from the one on screen; never overwrite one that isn't showing.
+  const target = tool === 'crop' ? s.expand.image : tool === 'adjust' ? s.adjust.image : s.resize.image
+  if (target !== s.viewing) return s.toast(`Open this image in ${TOOL_NAMES[tool]} first`, 'info')
+  try {
+    let a
+    if (tool === 'crop') {
+      const { image, left, top, right, bottom, angle } = s.expand
+      a = await api.transform(image!, { crop: { left, top, right, bottom, angle }, in_place: true })
+    } else if (tool === 'adjust') {
+      const f = s.adjust
+      const settings = pickAdjustments(f)
+      if (developer.src !== fileUrl(f.image!)) await developer.load(fileUrl(f.image!))
+      a = await api.saveRendered(f.image!, await developer.export(settings), settings, describe(settings), true)
+    } else {
+      const f = s.resize
+      const cur = assetOf(f.image)!
+      a = await api.transform(cur.id, { width: f.width || cur.width, height: f.height || cur.height, in_place: true })
+    }
+    markSavedOver(a.id)
+    s.upsertAsset(a)
+    s.useImage(tool, a.id)
+    if (tool === 'adjust') s.patch('adjust', NEUTRAL)
+    s.toast('Saved', 'success')
   } catch (e: any) {
     s.toast(e.message, 'error')
   }

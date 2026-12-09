@@ -7,6 +7,7 @@ import { api } from '../api'
 import { covered, fitCrop } from '../reframe'
 import { straighten } from './actions'
 import { canRunMoss, LayoutPanel, MossCreatePanel, runMoss } from './MossPanels'
+import { canRunVectorize, runVectorize, svgTemperature, VectorizePanel } from './SvgPanels'
 import { AdjustPanel, canRunTraditional, CropPanel, ResizePanel, runTraditional, TRADITIONAL_LABEL } from './Traditional'
 
 const ASPECTS = ['1:1', '4:3', '3:4', '3:2', '2:3', '16:9', '9:16', 'custom']
@@ -474,11 +475,12 @@ function RemixPanel() {
   )
 }
 
-const LABEL: Partial<Record<Tool, string>> = { create: 'Generate', edit: 'Apply edit', region: 'Change region', expand: 'Expand', cutout: 'Cut out', remix: 'Remix', layout: 'Generate layout' }
+const LABEL: Partial<Record<Tool, string>> = { create: 'Generate', edit: 'Apply edit', region: 'Change region', expand: 'Expand', cutout: 'Cut out', remix: 'Remix', layout: 'Generate layout', vectorize: 'Vectorize' }
 
 export async function runTool(tool: Tool) {
   const s = useStore.getState()
   if (s.workspace === 'traditional') return runTraditional(tool)
+  if (s.workspace === 'svg') return runVectorize()
   if (s.activeModel === 'moss') return runMoss(tool)
   if (tool === 'create') {
     const f = s.create
@@ -511,6 +513,7 @@ export async function runTool(tool: Tool) {
 function canRun(tool: Tool): string | null {
   const s = useStore.getState()
   if (s.workspace === 'traditional') return canRunTraditional(tool)
+  if (s.workspace === 'svg') return canRunVectorize()
   if (s.activeModel === 'moss') return canRunMoss(tool)
   if (tool === 'create') return s.create.prompt.trim() ? null : 'Write a prompt'
   if (tool === 'edit') return !s.edit.images.length ? 'Add an image' : !s.edit.prompt.trim() ? 'Write an instruction' : null
@@ -526,7 +529,8 @@ export function Inspector() {
   const activeModel = useStore((s) => s.activeModel)
   const workspace = useStore((s) => s.workspace)
   const traditional = workspace === 'traditional'
-  const count = useStore((s) => (s.activeModel === 'moss' ? s.moss.count : s.sampling.count))
+  const count = useStore((s) => (s.workspace === 'svg' ? (svgTemperature(s.vectorize) > 0 ? s.vectorize.count : 1) : s.activeModel === 'moss' ? s.moss.count : s.sampling.count))
+  useStore((s) => s.vectorize)
   useStore((s) => s.adjust)
   useStore((s) => s.resize)
   useStore((s) => s.moss)
@@ -558,6 +562,7 @@ export function Inspector() {
       if (tool === 'resize' && !s.resize.image) s.patch('resize', { image: viewing })
       return
     }
+    if (s.workspace === 'svg' && tool === 'vectorize' && !s.vectorize.image) s.patch('vectorize', { image: viewing })
     if (s.workspace !== 'qwen') return
     if (tool === 'region' && !s.region.image) s.patch('region', { image: viewing })
     if (tool === 'expand' && !s.expand.image) s.patch('expand', { image: viewing })
@@ -575,6 +580,8 @@ export function Inspector() {
             {tool === 'adjust' && <AdjustPanel />}
             {tool === 'resize' && <ResizePanel />}
           </>
+        ) : workspace === 'svg' ? (
+          <VectorizePanel />
         ) : activeModel === 'moss' ? (
           <>
             {tool === 'create' && <MossCreatePanel />}
@@ -603,7 +610,7 @@ export function Inspector() {
               setBusy(false)
             }
           }}
-          title={queueing && !cropOnly && !traditional ? 'Runs after the jobs ahead of it (⌘ Enter)' : '⌘ Enter'}
+          title={traditional ? 'Saves a copy (⌘ Enter). ⌘S saves over this image.' : queueing && !cropOnly ? 'Runs after the jobs ahead of it (⌘ Enter)' : '⌘ Enter'}
         >
           {busy && traditional ? 'Saving…' : blocker ?? (traditional ? (tool === 'crop' && expand.angle ? 'Straighten and crop' : TRADITIONAL_LABEL[tool]) : cropOnly ? (expand.angle ? 'Straighten' : 'Crop') : `${queueing ? 'Add to queue' : LABEL[tool]}${count > 1 ? ` · ${count}` : ''}`)}
         </button>

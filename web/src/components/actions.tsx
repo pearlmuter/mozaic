@@ -1,4 +1,4 @@
-import { Brush, Crop, Expand, LayoutTemplate, Scaling, Scissors, Shuffle, SlidersHorizontal, Sparkles, Wand2 } from 'lucide-react'
+import { Brush, Crop, Expand, LayoutTemplate, PenTool, Scaling, Scissors, Shuffle, SlidersHorizontal, Sparkles, Wand2 } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { api, type Asset } from '../api'
 import { assetOf, useStore, type Tool } from '../store'
@@ -14,6 +14,7 @@ export const TOOL_NAMES: Record<Tool, string> = {
   cutout: 'Cut out',
   remix: 'Remix',
   layout: 'Layout',
+  vectorize: 'Vectorize',
   crop: 'Crop',
   adjust: 'Adjust',
   resize: 'Resize',
@@ -27,18 +28,30 @@ export const TOOL_ICONS: Record<Tool, (size: number) => ReactNode> = {
   cutout: (s) => <Scissors size={s} />,
   remix: (s) => <Shuffle size={s} />,
   layout: (s) => <LayoutTemplate size={s} />,
+  vectorize: (s) => <PenTool size={s} />,
   crop: (s) => <Crop size={s} />,
   adjust: (s) => <SlidersHorizontal size={s} />,
   resize: (s) => <Scaling size={s} />,
 }
 
-export const OP_TOOL: Record<string, Tool> = { generate: 'create', edit: 'edit', region: 'region', expand: 'expand', cutout: 'cutout', remix: 'remix', adjust: 'adjust' }
+export const OP_TOOL: Record<string, Tool> = { generate: 'create', edit: 'edit', region: 'region', expand: 'expand', cutout: 'cutout', remix: 'remix', vectorize: 'vectorize', adjust: 'adjust' }
 
 /** Loads an image's recorded parameters back into the matching tool. */
 export function reuseSettings(a: Asset) {
   const s = useStore.getState()
   const p = a.params || {}
   if (a.op === 'adjust') return a.parents[0] ? reuseAdjustments(p, a.parents[0]) : undefined
+  if (a.op === 'vectorize') {
+    const presets: Record<string, number> = { graphic: 0, diagram: 0.2, illustration: 0.4, photo: 0.7 }
+    const kind = p.kind ?? 'graphic'
+    const custom = p.temperature !== undefined && p.temperature !== presets[kind]
+    s.patch('vectorize', { image: p.image ?? a.parents[0] ?? null, kind, customTemp: custom, temperature: p.temperature ?? 0, maxTokens: p.max_tokens ?? 30000, count: 1, seed: p.temperature ? (p.seed ?? -1) : -1 })
+    if (s.activeModel !== 'svg') s.switchModel('svg')
+    s.set({ tool: 'vectorize', view: 'studio' })
+    if (p.image) s.set({ viewing: p.image, live: null, compare: false })
+    s.toast('Loaded settings into Vectorize', 'success')
+    return
+  }
   if (p.model === 'moss') {
     s.patch('moss', {
       prompt: p.layout ? s.moss.prompt : (p.prompt ?? ''),
@@ -108,7 +121,8 @@ export function reuseSettings(a: Asset) {
 /** Imports dropped or pasted files and shows the first one. */
 export async function importFiles(files: File[]) {
   const s = useStore.getState()
-  const images = files.filter((f) => f.type.startsWith('image/'))
+  // A HEIC file can arrive without a type; the server turns it into a JPEG.
+  const images = files.filter((f) => f.type.startsWith('image/') || /\.hei[cf]$/i.test(f.name))
   if (!images.length) return
   try {
     const added = await api.upload(images)

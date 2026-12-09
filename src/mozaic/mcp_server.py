@@ -26,13 +26,14 @@ from . import config
 GUIDE = """\
 # Mozaic guide for agents
 
-Mozaic runs two local image models; only one is loaded at a time and Mozaic switches automatically
+Mozaic runs three local models; only one is loaded at a time and Mozaic switches automatically
 (switching costs a model load, so batch work per model):
 - **qwen** - Qwen Image 2.1 on ComfyUI: text to image plus every editing tool.
 - **moss** - MOSS-Image on MLX: text to image and layout-to-image only (generate_image with
   model="moss", generate_layout). Strong long text in English and Chinese, real negative prompts
   (CFG 3), SFT (polished) or Base (rawer, less curated) checkpoints, Turbo mode (~6x faster).
   No editing, region, expand, cut-out or remix: those tools always use Qwen.
+- **svg** - Baidu's Unlimited-SVG on MLX: turns any image into editable SVG code (vectorize_image).
 
 Images live in Mozaic's library and are referred to by a 12-character id. Any tool argument that takes an image also accepts an absolute
 file path, an http(s) URL or a data: URI; it is imported into the library first.
@@ -62,6 +63,18 @@ file path, an http(s) URL or a data: URI; it is imported into the library first.
 - Long, detailed prompts work well (up to 4K tokens); words to render go in double quotes.
 - Layouts: give a summary of the whole image and items with boxes; text items render their exact text.
 
+## Vectorizing (Unlimited-SVG)
+- vectorize_image redraws an image as a structured SVG (named groups, paths, gradients, real text) rather
+  than a bitmap trace. It works best on logos, icons, diagrams, charts and flat illustrations; photos come
+  out as a stylised illustration.
+- Pick `kind` for the image; it sets the sampling temperature Baidu recommends:
+  graphic (logos, icons, flat art) 0, diagram (charts, CAD, text-heavy) 0.2, illustration 0.4, photo 0.7.
+  Low temperatures keep geometry and text exact; photos need more, or greedy decoding loops.
+- The result is a library image whose `path` is the .svg file and `preview_png` a rendering of it.
+  `return_svg=true` also returns the SVG code. `tokens` is the SVG's length; a note says when it was cut off
+  at `max_tokens` or stopped in a repeating loop (then try a higher temperature, or kind="photo").
+- About 100-200 tokens a second: a logo takes seconds, a detailed photo 1-3 minutes.
+
 ## Timing
 On this Mac a 1 MP Qwen image takes a few minutes; MOSS takes about 2-3 minutes with turbo and
 12-15 minutes at the official 50 steps. The first job after a model switch also loads the model.
@@ -80,8 +93,9 @@ instant and skip the queue.
 """
 
 INSTRUCTIONS = (
-    "Mozaic creates and edits images with two local models: Qwen Image 2.1 (generation and all editing) and "
-    "MOSS-Image (generation and layout-to-image, strong text rendering). Read the mozaic://guide resource "
+    "Mozaic creates and edits images with local models: Qwen Image 2.1 (generation and all editing), "
+    "MOSS-Image (generation and layout-to-image, strong text rendering) and Unlimited-SVG (turns any image into "
+    "editable SVG code with vectorize_image). Read the mozaic://guide resource "
     "for prompting tips. Images are referenced by library id, absolute path, URL or data URI. Generation "
     "takes about a minute per image; tools wait for the result and return file paths plus small previews."
 )
@@ -191,12 +205,19 @@ class Api:
 
 
 def asset_summary(a: dict) -> dict:
-    return {
+    out = {
         "id": a["id"], "path": a["path"], "width": a["width"], "height": a["height"],
         "transparent": a["has_alpha"], "operation": a["op"], "prompt": a.get("prompt") or "",
         "seed": (a.get("params") or {}).get("seed"), "favorite": a["favorite"],
         "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(a["created_at"])),
     }
+    if a.get("kind") == "svg":
+        p = a.get("params") or {}
+        out.update(format="svg", preview_png=a.get("preview_path"), tokens=p.get("tokens"),
+                   temperature=p.get("temperature"))
+        if p.get("note"):
+            out["note"] = p["note"]
+    return out
 
 
 def job_line(j: dict) -> dict:
@@ -205,8 +226,8 @@ def job_line(j: dict) -> dict:
     out = {"job_id": j["id"], "operation": j["op"], "status": j["status"], "source": j.get("source", "app")}
     if p.get("prompt"):
         out["prompt"] = p["prompt"][:160]
-    if p.get("model") == "moss":
-        out["model"] = "moss"
+    if p.get("model") in ("moss", "svg"):
+        out["model"] = p["model"]
     if j["status"] == "running":
         out.update(progress=j["progress"], phase=j["phase"])
     if j["status"] in WAITING and j.get("eta") is not None:
@@ -266,7 +287,7 @@ def build_mcp(channel: bool = False) -> MCPServer:
 
     @mcp.tool(structured_output=False)
     async def mozaic_status() -> list:
-        """Engine state (ComfyUI), selected models, queued jobs and where the library lives."""
+        """Engine state, which models are installed, selected Qwen models, queued jobs and where the library lives."""
         status = await api.call("GET", "/api/status")
         try:
             status["models"] = await api.call("GET", "/api/models")
@@ -503,6 +524,40 @@ def build_mcp(channel: bool = False) -> MCPServer:
         return await api.run(ctx, "remix", params, wait, timeout, return_preview)
 
     @mcp.tool(structured_output=False)
+    async def vectorize_image(
+        image: str,
+        kind: str = "graphic",
+        temperature: float | None = None,
+        max_tokens: int = 30000,
+        count: int = 1,
+        seed: int = -1,
+        return_svg: bool = False,
+        wait: bool = True,
+        timeout: float = 1200,
+        return_preview: bool = True,
+        ctx: Context | None = None,
+    ) -> list:
+        """Redraw an image as editable SVG code with Unlimited-SVG (Baidu). Saved to the library as an .svg.
+
+        kind: what the image is, which sets the recommended temperature:
+              "graphic" (logos, icons, flat art) 0, "diagram" (charts, CAD, diagrams, text-heavy) 0.2,
+              "illustration" 0.4, "photo" (photos, natural scenes) 0.7.
+        temperature: override, 0-2. 0 is greedy and deterministic; raise it if the result was stopped in a loop.
+        max_tokens: SVG length limit (500-30000). Detailed photos use 10,000-20,000.
+        count: several variations (needs temperature > 0).
+        return_svg: also return the SVG code itself.
+        """
+        params = {"image": await api.image_id(image), "kind": kind, "temperature": temperature,
+                  "max_tokens": max_tokens, "count": count, "seed": seed}
+        out = await api.run(ctx, "vectorize", params, wait, timeout, return_preview)
+        if return_svg and wait:
+            summary = json.loads(out[0])
+            for img in summary.get("images", []):
+                if img.get("format") == "svg" and Path(img["path"]).exists():
+                    out.append(Path(img["path"]).read_text(encoding="utf-8"))
+        return out
+
+    @mcp.tool(structured_output=False)
     async def get_job(job_id: str, wait_seconds: float = 0, return_preview: bool = True,
                       ctx: Context | None = None) -> list:
         """Status of a job; with wait_seconds > 0, waits that long for it to finish and returns its images."""
@@ -603,7 +658,7 @@ def build_mcp(channel: bool = False) -> MCPServer:
         out: list = [json.dumps({**asset_summary(a), "parameters": a.get("params"), "parents": a.get("parents")},
                                 indent=2)]
         if full_resolution:
-            out.append(Image(path=a["path"]))
+            out.append(Image(path=a.get("preview_path") or a["path"]))
         elif return_preview:
             out.append(await api.preview(aid))
         return out

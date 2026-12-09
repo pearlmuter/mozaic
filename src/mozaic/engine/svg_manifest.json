@@ -1,0 +1,51 @@
+[
+  {
+    "rel": "unlimited-svg/config.json",
+    "url": "https://huggingface.co/baidu/Unlimited-SVG/resolve/b639846504cd82058351bd2db65da17c4a848b6c/config.json",
+    "size": 2898,
+    "sha256": "3e2add1fd92fdb163f02be3af1ae9b765f3e1bf3cd018ea0b6fbce9207ca3f7f",
+    "label": "Model config"
+  },
+  {
+    "rel": "unlimited-svg/processor_config.json",
+    "url": "https://huggingface.co/baidu/Unlimited-SVG/resolve/b639846504cd82058351bd2db65da17c4a848b6c/processor_config.json",
+    "size": 460,
+    "sha256": "0fe7ba9aa6b967a90e4af40d43c8030cbdd3dbcfbb387b8907625d5e54f0dbbe",
+    "label": "Model config"
+  },
+  {
+    "rel": "unlimited-svg/special_tokens_map.json",
+    "url": "https://huggingface.co/baidu/Unlimited-SVG/resolve/b639846504cd82058351bd2db65da17c4a848b6c/special_tokens_map.json",
+    "size": 801,
+    "sha256": "ab4bd57ce17d62e39e0a39e739de1e407484f090f0b2c7e391312bca7a5b061a",
+    "label": "Model config"
+  },
+  {
+    "rel": "unlimited-svg/tokenizer_config.json",
+    "url": "https://huggingface.co/baidu/Unlimited-SVG/resolve/b639846504cd82058351bd2db65da17c4a848b6c/tokenizer_config.json",
+    "size": 760325,
+    "sha256": "6c0effa3f079bc97fb363e3813c0d272adde38d6c8645a06e0e1d554fef87f94",
+    "label": "Model config"
+  },
+  {
+    "rel": "unlimited-svg/tokenizer.json",
+    "url": "https://huggingface.co/baidu/Unlimited-SVG/resolve/b639846504cd82058351bd2db65da17c4a848b6c/tokenizer.json",
+    "size": 10350376,
+    "sha256": "1c48b414abc79b697aeda45882188988393557ac349850e684fa1cd5c47304ad",
+    "label": "Tokenizer"
+  },
+  {
+    "rel": "unlimited-svg/model.safetensors.index.json",
+    "url": "https://huggingface.co/baidu/Unlimited-SVG/resolve/b639846504cd82058351bd2db65da17c4a848b6c/model.safetensors.index.json",
+    "size": 257611,
+    "sha256": "7176cc8c588a0f1e0bd4736f6dc0f507520adf197f0380d13a2aea3e4fcd2695",
+    "label": "Model config"
+  },
+  {
+    "rel": "unlimited-svg/model-00001-of-000001.safetensors",
+    "url": "https://huggingface.co/baidu/Unlimited-SVG/resolve/b639846504cd82058351bd2db65da17c4a848b6c/model-00001-of-000001.safetensors",
+    "size": 6672547088,
+    "sha256": "50b172bc0f6537cb5c941f3fd0e449e0a96758f2dafde79d42799c648f818cdc",
+    "label": "Unlimited-SVG weights (BF16)"
+  }
+]

@@ -3,6 +3,7 @@ import { Check, Copy, X } from 'lucide-react'
 import { api, native, type Settings as S, type Status } from '../api'
 import { useStore } from '../store'
 import { Seg, Toggle } from './ui'
+import { ModelManager } from './ModelManager'
 
 // What Mozaic downloads on first use and the terms each comes with. Mozaic ships none of it in the app itself.
 const LICENSES: { name: string; license: string; url: string; note?: string }[] = [
@@ -20,6 +21,9 @@ const LICENSES: { name: string; license: string; url: string; note?: string }[] 
     note: 'Includes the Qwen3.5-9B text encoder (Alibaba Cloud) and the FLUX.2 VAE and small decoder (Black Forest Labs), both Apache-2.0.',
   },
   { name: 'moss-image-mlx', license: 'Apache-2.0', url: 'https://github.com/felix-ab/moss-image-mlx' },
+  { name: 'Unlimited-SVG (model, Baidu)', license: 'MIT', url: 'https://github.com/baidu/Unlimited-SVG', note: 'Built on DeepSeek-OCR (MIT).' },
+  { name: 'unlimited-svg-mlx', license: 'MIT', url: 'https://github.com/Anionex/unlimited-svg-mlx', note: 'The MLX port that runs Unlimited-SVG on Apple Silicon; uses MLX-VLM (MIT).' },
+  { name: 'resvg', license: 'Apache-2.0 / MIT', url: 'https://github.com/linebender/resvg', note: 'Renders SVG previews for the library.' },
   { name: 'MLX and mlx-lm', license: 'MIT', url: 'https://github.com/ml-explore/mlx' },
   {
     name: 'ComfyUI',
@@ -95,6 +99,12 @@ export function SettingsModal() {
         </div>
         <div className="modal-body">
           <section className="settings-section">
+            <h3>Models on this Mac</h3>
+            <p className="hint" style={{ marginBottom: 10 }}>Download only the models you want, and delete the ones you don't use to free disk space. Only one is loaded at a time.</p>
+            <ModelManager />
+          </section>
+
+          <section className="settings-section">
             <h3>Engine</h3>
             <div className="field" style={{ marginBottom: 12 }}>
               <label>Engine</label>
@@ -154,7 +164,7 @@ export function SettingsModal() {
           </section>
 
           <section className="settings-section">
-            <h3>Models</h3>
+            <h3>Qwen model files</h3>
             {!models && <span className="hint">Model lists appear once the engine is ready.</span>}
             {models && (
               <div className="grid2">

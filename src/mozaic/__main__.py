@@ -30,7 +30,7 @@ def main() -> None:
     from .server import create_app
 
     from .comfy import engine
-    from .moss import moss_engine
+    from .moss import moss_engine, svg_engine
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -43,6 +43,7 @@ def main() -> None:
     finally:
         engine.stop_sync()
         moss_engine.stop_sync()
+        svg_engine.stop_sync()
 
 
 if __name__ == "__main__":

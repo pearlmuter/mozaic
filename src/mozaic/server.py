@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -23,14 +24,18 @@ from PIL import Image
 from . import __version__, config, imaging, library
 from .comfy import engine
 from .installer import installers
-from .moss import engines, moss_engine
-from .jobs import OPS, bus, queue
+from .moss import engines, moss_engine, svg_engine
+from .jobs import OPS, bus, job_model, queue
 
 log = logging.getLogger("mozaic.server")
 
 WEB_DIST = Path(__file__).resolve().parent / "web"
 if not WEB_DIST.exists():
     WEB_DIST = Path(__file__).resolve().parents[2] / "web" / "dist"
+
+# Stamped by scripts/build_app.sh, so the app can tell an out-of-date server from its own. None when run from source.
+_build_file = Path(__file__).resolve().parent / "build-id.txt"
+BUILD_ID = _build_file.read_text().strip() if _build_file.exists() else None
 
 
 class Activity:
@@ -61,6 +66,7 @@ def create_app(idle_exit: float = 0) -> FastAPI:
         queue.start()
         engines.listeners.append(bus.publish)
         moss_engine.listeners.append(bus.publish)
+        svg_engine.listeners.append(bus.publish)
         for model, inst in installers.items():
             inst.listeners.append(bus.publish)
             inst.on_ready = lambda m=model: engines.active == m and asyncio.create_task(engines.get(m).start())
@@ -80,6 +86,7 @@ def create_app(idle_exit: float = 0) -> FastAPI:
                 idle_task.cancel()
             await engine.stop()
             await moss_engine.stop()
+            await svg_engine.stop()
 
     app = FastAPI(title="Mozaic", version=__version__, lifespan=lifespan)
 
@@ -94,6 +101,9 @@ def create_app(idle_exit: float = 0) -> FastAPI:
     async def status():
         return {
             "version": __version__,
+            "build": BUILD_ID,
+            "pid": os.getpid(),
+            "busy": any(j.status in ("running", "queued") for j in queue.jobs.values()),
             "active_model": engines.active,
             "engine": engines.get(engines.active).status(),
             "engines": engines.statuses(),
@@ -145,10 +155,27 @@ def create_app(idle_exit: float = 0) -> FastAPI:
         await inst.cancel()
         return inst.public()
 
+    @app.post("/api/setup/remove")
+    async def setup_remove(model: str):
+        """Deletes a model's files and engine to free disk space. It can be downloaded again from Settings."""
+        inst = _installer(model)
+        if model == "qwen" and config.load_settings().comfy_mode != "bundled":
+            raise HTTPException(400, "Qwen runs on a ComfyUI that Mozaic doesn't manage, so its files aren't Mozaic's to delete")
+        if any(j.status in ("queued", "running", "paused") and job_model(j) == model for j in queue.jobs.values()):
+            raise HTTPException(409, f"{inst.title} has jobs in the queue. Cancel them first.")
+        await engines.get(model).stop()
+        await inst.remove()
+        if engines.active == model:
+            # Otherwise the next launch would start downloading it again as a first-run setup.
+            others = [m for m, i in installers.items() if m != model and i.ready()]
+            if others:
+                await engines.use(others[0])
+        return {"setup": inst.public(), "active_model": engines.active, "engines": engines.statuses()}
+
     @app.post("/api/model")
     async def set_model(body: dict = Body(...)):
         model = body.get("model", "")
-        if model not in ("qwen", "moss"):
+        if model not in installers:
             raise HTTPException(400, f"Unknown model '{model}'")
         # Never stop the engine under a running job: the switch happens once that job is done.
         if queue.request_switch(model):
@@ -258,16 +285,16 @@ def create_app(idle_exit: float = 0) -> FastAPI:
         a = library.get(aid)
         if not a or not Path(a["path"]).exists():
             raise HTTPException(404, "Not found")
-        return FileResponse(a["path"], media_type="image/png",
+        return FileResponse(a["path"],
                             filename=Path(a["path"]).name if download else None,
-                            headers={"Cache-Control": "max-age=31536000, immutable"})
+                            headers={"Cache-Control": "no-cache"})
 
     @app.get("/api/assets/{aid}/thumb")
     async def asset_thumb(aid: str):
         p = library.thumb_path(aid)
         if not p:
             raise HTTPException(404, "Not found")
-        return FileResponse(p, media_type="image/webp", headers={"Cache-Control": "max-age=31536000, immutable"})
+        return FileResponse(p, media_type="image/webp", headers={"Cache-Control": "no-cache"})
 
     @app.patch("/api/assets/{aid}")
     async def patch_asset(aid: str, body: dict = Body(...)):
@@ -286,23 +313,36 @@ def create_app(idle_exit: float = 0) -> FastAPI:
 
     @app.post("/api/assets/{aid}/transform")
     async def transform(aid: str, body: dict = Body(...)):
-        """Traditional rotate, flip and resize: instant pixel work that saves a new image."""
+        """Traditional rotate, flip, resize and crop: instant pixel work that saves a new image, or with
+        {"in_place": true} saves over this one."""
         a = library.get(aid)
         if not a:
             raise HTTPException(404, "Not found")
         try:
-            img, label = imaging.transform(library.open_image(aid), rotate=int(body.get("rotate") or 0),
-                                           flip=body.get("flip") or "", width=int(body.get("width") or 0),
-                                           height=int(body.get("height") or 0))
+            if crop := body.get("crop"):
+                original, _ = library.normalize(library.open_image(aid))
+                img, _ = imaging.reframe(original, crop["left"], crop["top"], crop["right"], crop["bottom"], crop["angle"], "blur")
+                label = "Crop"
+            else:
+                img, label = imaging.transform(library.open_image(aid), rotate=int(body.get("rotate") or 0),
+                                               flip=body.get("flip") or "", width=int(body.get("width") or 0),
+                                               height=int(body.get("height") or 0))
         except ValueError as e:
             raise HTTPException(400, str(e))
+        if body.get("in_place"):
+            try:
+                out = library.overwrite(aid, img)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+            bus.publish({"type": "asset_updated", "asset": out})
+            return out
         out = library.add_image(img, source="edited", op="transform", prompt=label, params=body, parents=[aid])
         bus.publish({"type": "asset", "asset": out})
         return out
 
     @app.post("/api/assets/rendered")
     async def rendered(file: UploadFile = File(...), parent: str = Form(...), params: str = Form("{}"),
-                       prompt: str = Form("Adjust")):
+                       prompt: str = Form("Adjust"), in_place: bool = Form(False)):
         """Saves an image the UI rendered from `parent` (Traditional › Adjust), with the settings it used."""
         if not library.get(parent):
             raise HTTPException(400, f"Unknown image id '{parent}'")
@@ -312,6 +352,13 @@ def create_app(idle_exit: float = 0) -> FastAPI:
             settings = json.loads(params)
         except Exception as e:
             raise HTTPException(400, f"Not a readable image ({e})")
+        if in_place:
+            try:
+                out = library.overwrite(parent, img)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+            bus.publish({"type": "asset_updated", "asset": out})
+            return out
         out = library.add_image(img, source="edited", op="adjust", prompt=prompt, params=settings, parents=[parent])
         bus.publish({"type": "asset", "asset": out})
         return out
@@ -408,7 +455,7 @@ def create_app(idle_exit: float = 0) -> FastAPI:
         async def spa(path: str):
             f = WEB_DIST / path
             if path and f.is_file() and WEB_DIST in f.resolve().parents:
-                return FileResponse(f)
+                return FileResponse(f, headers={"Cache-Control": "no-cache"})
             return FileResponse(WEB_DIST / "index.html", headers={"Cache-Control": "no-cache"})
     else:
         @app.get("/")
@@ -457,7 +504,6 @@ async def import_source(source: str, hidden: bool = False, name: str = "") -> di
 
 
 async def _idle_watch(idle_exit: float) -> None:
-    import os
     import signal
 
     while True:

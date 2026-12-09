@@ -19,10 +19,13 @@ from typing import Any
 from . import library
 
 # Seconds per image outside the sampling steps.
-OVERHEAD = {"qwen": 40.0, "qwen-edit": 45.0, "moss": 30.0, "moss-turbo": 30.0}
+OVERHEAD = {"qwen": 40.0, "qwen-edit": 45.0, "moss": 30.0, "moss-turbo": 30.0, "svg": 8.0}
 # Seconds per sampling step per megapixel^SIZE_EXPONENT on an M1 Max with a 32-core GPU. Measured with
 # Qwen: 1 MP generate 18 s/step, 4.2 MP generate 101 s/step, 3.4 MP cutout (6.8 MP with its reference) 133 s/step.
-BASE_RATE = {"qwen": 17.0, "qwen-edit": 12.0, "moss": 16.5, "moss-turbo": 7.5}
+# Unlimited-SVG has no steps: its "steps" are output tokens (about 110 a second on the M1 Max), and since the
+# length of an SVG isn't known in advance, a typical count for the kind of image stands in for it.
+BASE_RATE = {"qwen": 17.0, "qwen-edit": 12.0, "moss": 16.5, "moss-turbo": 7.5, "svg": 1 / 110}
+SVG_TOKENS = {"graphic": 2500, "diagram": 5000, "illustration": 9000, "photo": 15000}
 # Attention makes big images cost more than their pixel count alone.
 SIZE_EXPONENT = 1.25
 HISTORY = 12
@@ -31,18 +34,26 @@ _rates: dict[str, float] | None = None
 
 
 def kind(op: str, p: dict) -> str:
+    if op == "vectorize":
+        return "svg"
     if p.get("model") == "moss":
         return "moss-turbo" if p.get("turbo") else "moss"
     return "qwen" if op == "generate" else "qwen-edit"
 
 
 def steps(op: str, p: dict) -> int:
+    if op == "vectorize":
+        if p.get("tokens_per_image"):  # a finished job: what it really drew, so the rate calibrates right
+            return max(1, int(p["tokens_per_image"]))
+        return min(int(p.get("max_tokens") or 30000), SVG_TOKENS.get(p.get("kind") or "", 8000))
     return 15 if kind(op, p) == "moss-turbo" else int(p.get("steps") or 30)
 
 
 def megapixels(op: str, p: dict) -> float:
     """The pixels the model works on, in MP: the output, plus every reference image for edits, since those
     are part of the sequence each step attends over."""
+    if op == "vectorize":
+        return 1.0  # the model always sees one 2048² view
     if op == "generate":
         return int(p.get("width") or 1024) * int(p.get("height") or 1024) / 1e6
     src = p.get("image") or (p.get("images") or [None])[0]

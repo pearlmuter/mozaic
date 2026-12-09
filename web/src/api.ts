@@ -1,3 +1,5 @@
+export type ModelId = 'qwen' | 'moss' | 'svg'
+
 export type Asset = {
   id: string
   path: string
@@ -11,6 +13,8 @@ export type Asset = {
   params: Record<string, any>
   parents: string[]
   job_id: string | null
+  kind: 'raster' | 'svg'
+  preview_path?: string
   favorite: boolean
   hidden: boolean
   created_at: number
@@ -39,7 +43,7 @@ export type Job = {
   eta: number | null // estimated seconds until the job is done
 }
 
-export type Op = 'generate' | 'edit' | 'region' | 'expand' | 'cutout' | 'remix'
+export type Op = 'generate' | 'edit' | 'region' | 'expand' | 'cutout' | 'remix' | 'vectorize'
 
 export type EngineStatus = {
   model?: string
@@ -72,6 +76,8 @@ export type SetupStatus = {
   disk_needed: number
   ram_gb: number
   warnings: string[]
+  installed_bytes: number
+  total_bytes: number
 }
 
 export type Status = {
@@ -142,9 +148,11 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
 
 export const api = {
   status: () => req<Status>('GET', '/api/status'),
-  setupStart: () => req<SetupStatus>('POST', '/api/setup/start'),
-  setupCancel: () => req<SetupStatus>('POST', '/api/setup/cancel'),
-  setModel: (model: string) => req<{ active_model: 'qwen' | 'moss'; engines: Record<string, EngineStatus>; switch_after?: 'qwen' | 'moss' }>('POST', '/api/model', { model }),
+  setup: (model: string) => req<SetupStatus>('GET', `/api/setup?model=${model}`),
+  setupStart: (model?: string) => req<SetupStatus>('POST', `/api/setup/start${model ? `?model=${model}` : ''}`),
+  setupCancel: (model?: string) => req<SetupStatus>('POST', `/api/setup/cancel${model ? `?model=${model}` : ''}`),
+  setupRemove: (model: string) => req<{ setup: SetupStatus; active_model: ModelId; engines: Record<string, EngineStatus> }>('POST', `/api/setup/remove?model=${model}`),
+  setModel: (model: string) => req<{ active_model: ModelId; engines: Record<string, EngineStatus>; switch_after?: ModelId }>('POST', '/api/model', { model }),
   mossInfo: () => req<{ loras: string[] }>('GET', '/api/moss'),
   engine: (action: 'start' | 'stop' | 'restart' | 'free') => req<EngineStatus>('POST', `/api/engine/${action}`),
   models: () => req<Models>('GET', '/api/models'),
@@ -174,19 +182,25 @@ export const api = {
   pause: (id: string) => req<{ ok: boolean }>('POST', `/api/jobs/${id}/pause`),
   resume: (id: string) => req<{ ok: boolean }>('POST', `/api/jobs/${id}/resume`),
   reorder: (ids: string[]) => req<{ order: string[] }>('POST', '/api/jobs/order', { ids }),
-  transform: (id: string, body: { rotate?: number; flip?: 'h' | 'v'; width?: number; height?: number }) => req<Asset>('POST', `/api/assets/${id}/transform`, body),
-  saveRendered: (parent: string, image: Blob, params: Record<string, any>, prompt: string) => {
+  transform: (id: string, body: { rotate?: number; flip?: 'h' | 'v'; width?: number; height?: number; crop?: { left: number; top: number; right: number; bottom: number; angle: number }; in_place?: boolean }) => req<Asset>('POST', `/api/assets/${id}/transform`, body),
+  saveRendered: (parent: string, image: Blob, params: Record<string, any>, prompt: string, inPlace = false) => {
     const fd = new FormData()
     fd.append('file', image, 'adjusted.png')
     fd.append('parent', parent)
     fd.append('params', JSON.stringify(params))
     fd.append('prompt', prompt)
+    fd.append('in_place', String(inPlace))
     return req<Asset>('POST', '/api/assets/rendered', fd)
   },
 }
 
-export const fileUrl = (id: string) => `/api/assets/${id}/file`
-export const thumbUrl = (id: string) => `/api/assets/${id}/thumb`
+// Images saved over this session: the page would otherwise keep showing what it already loaded for that URL.
+const savedOver: Record<string, number> = {}
+export const markSavedOver = (id: string) => void (savedOver[id] = Date.now())
+const version = (id: string) => (savedOver[id] ? `?v=${savedOver[id]}` : '')
+
+export const fileUrl = (id: string) => `/api/assets/${id}/file${version(id)}`
+export const thumbUrl = (id: string) => `/api/assets/${id}/thumb${version(id)}`
 
 // Native shell bridge (WKWebView). Falls back to browser behaviour when absent.
 type Bridge = { postMessage: (m: unknown) => void }
@@ -199,7 +213,7 @@ export const native = {
     if (b) b.postMessage({ action: 'saveAs', path: a.path, name: suggestedName(a) })
     else {
       const link = document.createElement('a')
-      link.href = `${fileUrl(a.id)}?download=1`
+      link.href = `/api/assets/${a.id}/file?download=1`
       link.download = suggestedName(a)
       link.click()
     }
@@ -207,6 +221,7 @@ export const native = {
   copyImage: async (a: Asset) => {
     const b = bridge()
     if (b) return b.postMessage({ action: 'copyImage', path: a.path })
+    if (a.kind === 'svg') return navigator.clipboard.writeText(await (await fetch(fileUrl(a.id))).text())
     const blob = await (await fetch(fileUrl(a.id))).blob()
     await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
   },
@@ -219,5 +234,5 @@ export const native = {
 
 function suggestedName(a: Asset) {
   const base = (a.prompt || a.name || a.op).replace(/[^\w\s-]/g, '').trim().slice(0, 48).replace(/\s+/g, '-')
-  return `${base || 'mozaic'}-${a.id}.png`
+  return `${base || 'mozaic'}-${a.id}.${a.path.split('.').pop()}`
 }
